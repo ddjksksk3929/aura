@@ -1,0 +1,78 @@
+name: Build x4 (windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [x4-support]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-x4-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build larp (aura.exe)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (pinned toolchain file)
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $ErrorActionPreference = 'Stop'
+            Invoke-WebRequest -Uri https://win.rustup.rs -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --default-toolchain none --profile minimal
+            $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+            echo "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+          }
+          rustup toolchain install
+          rustup default
+
+      - name: Locate dxc (Windows SDK)
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $dxc) { throw "dxc.exe not found under $kits (install Windows SDK on the runner)." }
+          echo "DXC=$dxc" >> $env:GITHUB_ENV
+          & $dxc -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+          Write-Host "DXC=$dxc"
+
+      - name: Build aura.exe (x4 patch)
+        run: cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+
+      - name: Verify exe and stage artifact
+        run: |
+          $exe = 'target\x86_64-pc-windows-msvc\release\aura.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Get-ChildItem -Recurse -Filter '*.exe' target\x86_64-pc-windows-msvc\release -ErrorAction SilentlyContinue | Select-Object FullName, Length
+            throw "Expected build output missing: $exe"
+          }
+          $item = Get-Item -LiteralPath $exe
+          Write-Host ("aura.exe bytes={0} modified={1}" -f $item.Length, $item.LastWriteTime.ToString('o'))
+          New-Item -ItemType Directory -Force -Path dist-x4 | Out-Null
+          Copy-Item -LiteralPath $exe -Destination 'dist-x4\aura.exe'
+          if (Test-Path -LiteralPath 'target\shader-replace') {
+            Copy-Item -Recurse -Force -LiteralPath 'target\shader-replace' -Destination 'dist-x4\shader-replace'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aura-x4-${{ github.sha }}
+          path: dist-x4
+          if-no-files-found: error
+          retention-days: 30
