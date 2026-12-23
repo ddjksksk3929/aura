@@ -17,8 +17,9 @@ use windows::core::Interface;
 use crate::dlss::{CreateFeature, EvaluateFeature, ReleaseFeature, export, lock, succeeded, wide};
 
 /// The most frames generated to one of the title's.
-/// shortcut: the library does up to five; as [`crate::mvfg::MOST`], raise it when the pacer holds a queue.
-pub(crate) const MOST: u32 = 1;
+/// Up to three generated frames to one of the title's (a 4x rate), held by the caller to
+/// [`crate::dlssfg`]'s most. The library does up to five.
+pub(crate) const MOST: u32 = 3;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const FEATURE: i32 = 11;
@@ -298,10 +299,32 @@ impl Context {
         Ok(Context { library, handle, values })
     }
 
-    /// Records the frame between the one before and `f.picture` on `list`, into the first of `f.outputs`; with no
+    /// Records `f.outputs.len()` frames between the one before and `f.picture` on `list` (up to [`MOST`]); with no
     /// frame before, or on a reset, `f.picture` itself. The library runs its network when the queue is given `list`
     /// and writes the output behind it: read it, or change its state, in a later list.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &crate::mvfg::Frame, camera: &Camera) -> Result<(), String> {
+        // One NGX evaluation per generated frame, as NGX's own DLSS-G path
+        // does in this layer's main line: MultiFrameCount is how many are
+        // generated to this title frame, MultiFrameIndex counts from 1.
+        let count = f.outputs.len().min(MOST as usize);
+        if count == 0 {
+            return Ok(());
+        }
+        for (index, output) in f.outputs[..count].iter().enumerate() {
+            self.generate_one(list, f, camera, count as u32, index as u32 + 1, output)?;
+        }
+        Ok(())
+    }
+
+    fn generate_one(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &crate::mvfg::Frame,
+        camera: &Camera,
+        count: u32,
+        index: u32,
+        output: &ID3D12Resource,
+    ) -> Result<(), String> {
         let v = &self.values;
         for (name, resource) in [
             (c"DLSSG.Backbuffer", Some(f.picture)),
@@ -309,7 +332,7 @@ impl Context {
             (c"DLSSG.MVecs", Some(f.vectors)),
             (c"DLSSG.HUDLess", None),
             (c"DLSSG.UI", None),
-            (c"DLSSG.OutputInterpolated", f.outputs.first()),
+            (c"DLSSG.OutputInterpolated", Some(output)),
             (c"DLSSG.OutputReal", None),
         ] {
             v.resource(name, resource);
@@ -324,8 +347,8 @@ impl Context {
         }
         let hdr = crate::fsrfg::hdr(f.format);
         for (name, value) in [
-            (c"DLSSG.MultiFrameCount", 1),
-            (c"DLSSG.MultiFrameIndex", 1),
+            (c"DLSSG.MultiFrameCount", count),
+            (c"DLSSG.MultiFrameIndex", index),
             (c"DLSSG.DepthInverted", u32::from(f.depth_inverted)),
             (c"DLSSG.CameraMotionIncluded", 1),
             (c"DLSSG.ColorBuffersHDR", u32::from(hdr)),

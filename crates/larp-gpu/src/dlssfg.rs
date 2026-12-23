@@ -259,7 +259,7 @@ pub fn default_generator() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS/ANR 1 to 3, FSR/MVFG 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -283,13 +283,13 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 MVFG; `None`: the default, DLSS
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 MVFG, 5 ANR FG; `None`: the default, DLSS
 /// where it can generate, else FSR), from any thread at any time; taken at the
 /// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -1403,8 +1403,17 @@ enum Show {
 
 impl Show {
     fn due(self, interval: Duration) -> Option<Instant> {
+        self.due_at_step(interval, 1, 2)
+    }
+
+    /// The due time of the `step`-th of `steps` even steps across
+    /// `interval` (step 1 of 2 is the half step [Show::due] has always
+    /// given), from when this present was entered.
+    fn due_at_step(self, interval: Duration, step: u32, steps: u32) -> Option<Instant> {
         match self {
-            Self::Called { entered, hr: 0, .. } => entered.checked_add(interval / 2),
+            Self::Called { entered, hr: 0, .. } if steps != 0 && step >= 1 && step <= steps => {
+                entered.checked_add(interval / steps * step)
+            }
             _ => None,
         }
     }
@@ -1440,8 +1449,11 @@ struct Presenting {
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// FSR 2x queues exactly one real picture per successful generated call.
-    waiting: Option<Instant>,
+    /// Pictures queued to be shown at their times, in show order: the
+    /// generated ones still to come, then the kept real one. Empty
+    /// between title frames at 2x (one generated call queues its kept
+    /// picture); at 3x/4x several are queued.
+    waiting: std::collections::VecDeque<(Shown, Instant)>,
     cadence: Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -1479,7 +1491,7 @@ impl Presenting {
             field_refused: false,
             stretched: None,
             retiring: Vec::new(),
-            waiting: None,
+            waiting: Default::default(),
             cadence: Cadence::default(),
             earlier: None,
             anew: true,
@@ -1521,8 +1533,9 @@ impl Presenting {
 
     fn resize_ready(&mut self, done: Finished) {
         retire_completed(&mut self.retiring, done);
-        if self.waiting.take().is_some() {
-            CANCELED.fetch_add(1, Relaxed);
+        if !self.waiting.is_empty() {
+            CANCELED.fetch_add(self.waiting.len() as u64, Relaxed);
+            self.waiting.clear();
         }
         self.reset_cadence();
         self.release_images();
@@ -1741,12 +1754,14 @@ impl Presenting {
 
     // Both claimants hold PRESENTING through the deadline and DXGI call.
     fn catch_up(&mut self, host: &Host) -> bool {
-        let Some(due) = self.waiting else { return false };
+        let Some((_, due)) = self.waiting.back().copied() else { return false };
         self.reap();
-        self.waiting = None;
+        self.waiting.clear();
         wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
         tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
+        // Generated pictures still queued are let go with the kept one:
+        // the title's next frame is already here, so they are late.
         self.kept(host, true);
         true
     }
@@ -2341,13 +2356,14 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    debug_assert_eq!(each, 1);
     if !p.cadence.permit(Instant::now(), caught_up) {
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
+    let steps = each + 1;
+    let interval = p.cadence.interval;
     let first = p.show(host, Shown::Generated(0), true);
-    let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval)) else {
+    let Some(first_due) = interval.and_then(|interval| first.due_at_step(interval, 1, steps)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
         return match first {
@@ -2360,9 +2376,21 @@ pub(crate) fn present(
         };
     };
     if let Show::Called { returned, .. } = first {
-        tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
+        tracing::trace!(?first_due, ?returned, already_due = returned >= first_due, "FSR kept deadline");
     }
-    p.waiting = Some(due);
+    // The rest: generated 1..each at their even steps, then the kept real
+    // picture at the next title frame's own step. At 2x (each 1) this is
+    // exactly the old queue: only the kept picture, due at the half step.
+    if let Some(interval) = interval {
+        for index in 1..each as usize {
+            if let Some(at) = first.due_at_step(interval, index as u32 + 1, steps) {
+                p.waiting.push_back((Shown::Generated(index), at));
+            }
+        }
+        if let Some(at) = first.due_at_step(interval, steps, steps) {
+            p.waiting.push_back((Shown::Kept, at));
+        }
+    }
     // Before the pacer can take the kept picture and find its present failed.
     let backend = match generator {
         Generator::Mvfg => Backend::Mvfg,
@@ -2958,12 +2986,36 @@ pub(crate) fn before_resize() {
     }
 }
 
+/// Shows the front of the queued pictures, when one is due. True: one
+/// was shown (or the queue was found empty). Called with
+/// [`PRESENTING`] held, by the pacer only.
+fn drain_one(host: &Host, p: &mut Presenting) -> bool {
+    let Some((shown, at)) = p.waiting.front().copied() else { return true };
+    let now = Instant::now();
+    if at > now {
+        return false;
+    }
+    let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+    p.reap();
+    p.waiting.pop_front();
+    tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, shown_kept = shown == Shown::Kept, "FSR worker picture");
+    match shown {
+        Shown::Kept => {
+            p.kept(host, true);
+        }
+        Shown::Generated(_) => {
+            p.show(host, shown, true);
+        }
+    }
+    true
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting);
+        let due = presenting.as_ref().and_then(|p| p.waiting.front()).map(|(_, at)| *at);
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2972,16 +3024,11 @@ fn pacer(host: &'static Host) {
                     let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
                     tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
                     guard
+                } else if let Some(p) = presenting.as_mut() {
+                    let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                    drain_one(host, p);
+                    presenting
                 } else {
-                    if let Some(p) = presenting.as_mut()
-                        && p.waiting.is_some()
-                    {
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.reap();
-                        p.waiting = None;
-                        tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
-                        p.kept(host, true);
-                    }
                     presenting
                 }
             }
@@ -3203,6 +3250,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn even_steps_split_the_interval_for_every_multiplier() {
+        use super::{Duration, Instant, Show};
+        let us = Duration::from_micros;
+        let t = Instant::now();
+        let show = Show::Called { entered: t, returned: t, hr: 0 };
+        // 2x: the half step the kept picture has always kept.
+        assert_eq!(show.due(us(20000)), Some(t + us(10000)));
+        assert_eq!(show.due_at_step(us(20000), 1, 2), show.due(us(20000)));
+        // 3x and 4x: generated pictures at their even steps, kept last.
+        for steps in [3u32, 4] {
+            let interval = us(12000 * u64::from(steps));
+            let dues: Vec<_> = (1..=steps).map(|step| show.due_at_step(interval, step, steps)).collect();
+            let expected: Vec<_> = (1..=steps).map(|step| Some(t + us(12000 * u64::from(step)))).collect();
+            assert_eq!(dues, expected);
+        }
+        // Out-of-range steps and failed presents have no due time.
+        assert_eq!(show.due_at_step(us(20000), 0, 4), None);
+        assert_eq!(show.due_at_step(us(20000), 5, 4), None);
+        assert_eq!(show.due_at_step(us(20000), 1, 0), None);
+        let failed = Show::Called { entered: t, returned: t, hr: -1 };
+        assert_eq!(failed.due_at_step(us(20000), 1, 4), None);
+        assert_eq!(Show::NotSubmitted.due_at_step(us(20000), 1, 4), None);
+    }
     #[test]
     fn pause_focus_and_recovery_reseed_the_estimate() {
         use super::{Cadence, Duration, Instant};
