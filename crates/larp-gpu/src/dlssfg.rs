@@ -1381,7 +1381,7 @@ impl Cadence {
 
     fn permit(&self, now: Instant, caught_up: bool) -> bool {
         let Some(interval) = self.interval else { return false };
-        if caught_up { return false; }
+        if caught_up && !self.waiting.is_empty() { return false; }
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
         let tolerance = interval / 4;
@@ -1756,12 +1756,24 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) -> bool {
         let Some((_, due)) = self.waiting.back().copied() else { return false };
         self.reap();
-        self.waiting.clear();
+        // At 3x/4x the title can arrive before the pacer drained all queued
+        // generated pictures. Show the ones already due instead of dropping
+        // them, so a busy frame does not cut 4x down to ~2.5x.
+        let now = Instant::now();
+        while let Some((shown, at)) = self.waiting.front().copied() {
+            if at > now { break; }
+            self.waiting.pop_front();
+            match shown {
+                Shown::Kept => { self.kept(host, true); }
+                Shown::Generated(_) => { self.show(host, shown, true); }
+            }
+        }
         wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
         tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
-        // Generated pictures still queued are let go with the kept one:
-        // the title's next frame is already here, so they are late.
+        if !self.waiting.is_empty() {
+            return true;
+        }
         self.kept(host, true);
         true
     }
