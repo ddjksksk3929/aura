@@ -325,7 +325,12 @@ impl Context {
         index: u32,
         output: &ID3D12Resource,
     ) -> Result<(), String> {
-        let v = &self.values;
+        // Each NGX evaluation gets its own parameter map: with 4x the loop issues
+        // three evaluations on one command list, and NGX may read the map when the
+        // list executes, after a shared map would have been overwritten by the
+        // later MultiFrameIndex / OutputInterpolated values.
+        let own = Values::new();
+        let v = &*own;
         for (name, resource) in [
             (c"DLSSG.Backbuffer", Some(f.picture)),
             (c"DLSSG.Depth", Some(f.depth)),
