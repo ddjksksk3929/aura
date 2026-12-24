@@ -1370,18 +1370,18 @@ impl Cadence {
             return None;
         }
         let step = now.saturating_duration_since(self.arrival.replace(now)?);
-        if step > Duration::from_millis(100) {
-            *self = Self { arrival: Some(now), ..Self::default() };
-            return None;
-        }
-        let sample = step.max(Duration::from_millis(4));
+        // A hitch (loading, DirectStorage, a stall) must not reset the
+        // cadence: with 3x/4x a single >100 ms gap used to drop interval to
+        // None, which disabled generation for many frames and made 4x look
+        // like a jerky ~2x. Keep the measured interval and clamp the sample.
+        let sample = step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
-        Some(step)
+        Some(sample)
     }
 
     fn permit(&self, now: Instant, caught_up: bool) -> bool {
         let Some(interval) = self.interval else { return false };
-        if caught_up { return false; }
+        // catch_up() now drains due queued pictures instead of dropping them.
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
         let tolerance = interval / 4;
