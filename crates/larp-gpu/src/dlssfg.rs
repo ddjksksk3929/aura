@@ -1381,7 +1381,7 @@ impl Cadence {
 
     fn permit(&self, now: Instant, caught_up: bool) -> bool {
         let Some(interval) = self.interval else { return false };
-        if caught_up && !self.waiting.is_empty() { return false; }
+        if caught_up { return false; }
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
         let tolerance = interval / 4;
